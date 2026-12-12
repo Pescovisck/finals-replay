@@ -49,7 +49,7 @@
       }
     },
     "license": "GPL-3.0-or-later",
-    "homepage": "https://github.com/QuentinSoftpaw/finals-replay",
+    "homepage": "https://github.com/Pescovisck/finals-replay",
     "copyright": "Copyright (C) 2026 QuentinSoftpaw. Licensed under the GNU GPL v3 or later.",
     "category": "Video",
     "longDescription": "Records THE FINALS automatically and turns each game into a report: full footage, your elims, deaths, assists and revives on a timeline, the lobby scoreboard, and ranked progress.",
@@ -59,7 +59,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM4MjVENkEzOUQ1NkE2RDMKUldUVHBsYWRvOVlseURGN1JhWld2RkkwNUZFSGk4Ukt2bDA3KzhZMUVIYVRKOEFKcTNnM2s2ekUK",
       "endpoints": [
-        "https://github.com/QuentinSoftpaw/finals-replay/releases/latest/download/latest.json"
+        "https://github.com/Pescovisck/finals-replay/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

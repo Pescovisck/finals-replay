@@ -5,8 +5,8 @@ edition = "2024"
 description = "Lightweight auto-recorder and match reporter for THE FINALS"
 default-run = "finals-replay"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/QuentinSoftpaw/finals-replay"
-homepage = "https://github.com/QuentinSoftpaw/finals-replay"
+repository = "https://github.com/Pescovisck/finals-replay"
+homepage = "https://github.com/Pescovisck/finals-replay"
 authors = ["QuentinSoftpaw"]
 
 [[bin]]
