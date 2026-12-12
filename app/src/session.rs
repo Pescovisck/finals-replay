@@ -197,7 +197,35 @@ pub struct Session {
 }
 
 /// Bump whenever recompute logic changes in a way saved games should get.
-pub const LOGIC_VERSION: u32 = 18;
+pub const LOGIC_VERSION: u32 = 19;
+
+/// Merge round `m` (later) into `prev`: one round covering both.
+fn absorb_round(prev: &mut Match, m: Match) {
+    let last_read = m.events.iter().map(|e| e.t_ms).chain(m.kills.iter().map(|k| k.t_ms)).chain(m.scoreboards.iter().map(|x| x.t_ms)).max();
+    prev.ended_ms = match (prev.ended_ms, m.ended_ms) {
+        (Some(a), Some(b)) => Some(a.max(b).max(last_read.unwrap_or(b))),
+        _ => None,
+    };
+    if m.end_kind.is_some() {
+        prev.end_kind = m.end_kind;
+        prev.end_text = m.end_text;
+    }
+    prev.events.extend(m.events);
+    prev.events.sort_by_key(|e| e.t_ms);
+    prev.scoreboards.extend(m.scoreboards);
+    prev.scoreboards.sort_by_key(|x| x.t_ms);
+    prev.kills.extend(m.kills);
+    prev.kills.sort_by_key(|k| k.t_ms);
+    prev.roster_reads.extend(m.roster_reads);
+    prev.roster_reads.sort_by_key(|r| r.t_ms);
+    prev.chat.extend(m.chat);
+    prev.chat.sort_by_key(|c| c.t_ms);
+    prev.own_wipes.extend(m.own_wipes);
+    prev.own_wipes.sort();
+    if prev.map.is_none() {
+        prev.map = m.map;
+    }
+}
 
 impl Session {
     pub fn new(started_ms: i64, player_name: &str) -> Self {
@@ -265,6 +293,13 @@ impl Session {
                 prev.map = last.map;
             }
         }
+        // A "round" lasting a few seconds isn't one: a game whose HUD wasn't
+        // recognised had each elim or death open a round that was closed on
+        // the next tick (one Point Break game saved as 37 rounds, each then
+        // calibrated against the whole game's scoreboard, so elims and
+        // deaths were counted many times over). Fold them into the round
+        // they were part of.
+        self.fold_blip_rounds();
         // Drop empty in-between "matches" (a banner or results screen between
         // rounds): no time, nothing recorded.
         if self.matches.len() > 1 {
@@ -399,6 +434,31 @@ impl Session {
     /// board was read from 12:55, its start seen at 12:59). A board read
     /// after a round ended that shows two or more people none of that round's
     /// boards had is the next round's: nobody joins a round that's over.
+    fn fold_blip_rounds(&mut self) {
+        const BLIP_MS: i64 = 15_000;
+        let blip = |m: &Match| m.ended_ms.is_some_and(|e| e - m.started_ms < BLIP_MS);
+        let game_over = |m: &Match| matches!(m.end_kind, Some(EndKind::Victory) | Some(EndKind::Out));
+        // Saved games only: the live one's rounds are still being tracked.
+        if self.ended_ms.is_none() || self.matches.len() < 2 || !self.matches.iter().any(|m| blip(m)) {
+            return;
+        }
+        let mut out: Vec<Match> = Vec::with_capacity(self.matches.len());
+        for m in std::mem::take(&mut self.matches) {
+            match out.last_mut() {
+                // Into the round before, unless that one ended the game.
+                Some(prev) if (blip(&m) && !game_over(prev)) || (blip(prev) && !game_over(prev)) => absorb_round(prev, m),
+                _ => out.push(m),
+            }
+        }
+        for (i, m) in out.iter_mut().enumerate() {
+            m.index = i as u32 + 1;
+            if m.label.starts_with("Match ") {
+                m.label = format!("Match {}", i + 1);
+            }
+        }
+        self.matches = out;
+    }
+
     fn move_next_round_boards(&mut self) {
         use crate::text::name_similarity;
         for i in 0..self.matches.len().saturating_sub(1) {
@@ -1854,6 +1914,41 @@ mod tests {
         m.tick(last + NO_HUD_MATCH_END_MS + 1);
         let s = m.session.as_ref().unwrap();
         assert_eq!(s.matches[0].ended_ms, Some(last + 5_000));
+    }
+
+    #[test]
+    fn blip_rounds_of_a_saved_game_fold_into_one() {
+        // How the Point Break game was saved: rounds of zero length, each
+        // with a few events, plus the game's scoreboard reads.
+        let mut s = Session::new(0, "x");
+        for i in 0..6i64 {
+            let t = 10_000 + i * 60_000;
+            s.matches.push(Match {
+                index: i as u32 + 1,
+                label: format!("Match {}", i + 1),
+                started_ms: t,
+                ended_ms: Some(t),
+                end_kind: if i == 5 { Some(EndKind::Victory) } else { None },
+                end_text: None,
+                events: Vec::new(),
+                scoreboards: Vec::new(),
+                stats: Stats::default(),
+                kills: Vec::new(),
+                roster_reads: Vec::new(),
+                chat: Vec::new(),
+                own_wipes: Vec::new(),
+                lobby: crate::lobby::Lobby::default(),
+                map: None,
+            });
+            s.push_event(i as usize, t, EventKind::Elim, None, Source::Popup, 0.7);
+        }
+        s.ended_ms = Some(400_000);
+        s.recompute();
+        assert_eq!(s.matches.len(), 1);
+        let m = &s.matches[0];
+        assert_eq!((m.started_ms, m.ended_ms), (10_000, Some(310_000)));
+        assert_eq!(m.end_kind, Some(EndKind::Victory));
+        assert_eq!(s.totals.elims, 6);
     }
 
     #[test]
