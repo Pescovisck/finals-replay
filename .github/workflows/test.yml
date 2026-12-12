@@ -1,0 +1,37 @@
+# Runs the library unit tests (pure-logic modules in finals_core) on every
+# push and pull request. The crate links Windows APIs, so it needs a Windows
+# runner even though the tests themselves don't touch the OS.
+name: Test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR cancels the run still in progress.
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      # capture_device_has_video_support needs a real graphics card; GitHub's
+      # Windows runners only have the software adapter (Microsoft Basic Render
+      # Driver, no video support). It still runs with a plain local cargo test.
+      - name: cargo test --lib
+        working-directory: app
+        run: cargo test --lib --locked -- --exact --skip capture::tests::capture_device_has_video_support

@@ -17,9 +17,89 @@ use crate::types::EndKind;
 
 pub fn write_atomic(p: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = p.with_extension("tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, p).with_context(|| format!("rename to {}", p.display()))?;
+    retry_locked(|| fs::write(&tmp, bytes)).with_context(|| format!("write {}", tmp.display()))?;
+    retry_locked(|| fs::rename(&tmp, p)).with_context(|| format!("rename to {}", p.display()))?;
     Ok(())
+}
+
+/// Another process has the file open for a moment: on Windows, antivirus,
+/// search indexing and backup or sync tools open a file just after it's
+/// written, and a write or rename over it then fails with a sharing
+/// violation (os error 32). Those holds last milliseconds to a second or two,
+/// so try again for up to ~3 s instead of losing the write.
+fn retry_locked<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut wait = 25u64;
+    let mut waited = 0u64;
+    loop {
+        match f() {
+            Err(e) if is_transient_lock(&e) && waited < 3_000 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                waited += wait;
+                wait = (wait * 2).min(400);
+            }
+            r => return r,
+        }
+    }
+}
+
+/// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+fn is_transient_lock(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+/// Duration of an MP4 file from its movie header, in ms. None while the file
+/// is still being written (no `moov` yet) or isn't an MP4.
+pub fn mp4_duration_ms(path: &Path) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    while pos + 8 <= len {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h[..8]).ok()?;
+        let mut size = u32::from_be_bytes(h[0..4].try_into().ok()?) as u64;
+        let kind: [u8; 4] = h[4..8].try_into().ok()?;
+        let mut header = 8u64;
+        if size == 1 {
+            f.read_exact(&mut h[8..16]).ok()?;
+            size = u64::from_be_bytes(h[8..16].try_into().ok()?);
+            header = 16;
+        } else if size == 0 {
+            size = len - pos;
+        }
+        if size < header {
+            return None;
+        }
+        if &kind == b"moov" {
+            let n = (size - header).min(16 << 20) as usize;
+            let mut moov = vec![0u8; n];
+            f.read_exact(&mut moov).ok()?;
+            return mvhd_duration_ms(&moov);
+        }
+        pos += size;
+    }
+    None
+}
+
+fn mvhd_duration_ms(moov: &[u8]) -> Option<i64> {
+    let mut i = 0usize;
+    while i + 8 <= moov.len() {
+        let size = u32::from_be_bytes(moov[i..i + 4].try_into().ok()?) as usize;
+        if &moov[i + 4..i + 8] == b"mvhd" {
+            let b = moov.get(i + 8..i + size.max(8))?;
+            let (scale, dur) = match *b.first()? {
+                1 => (u32::from_be_bytes(b.get(20..24)?.try_into().ok()?) as u64, u64::from_be_bytes(b.get(24..32)?.try_into().ok()?)),
+                _ => (u32::from_be_bytes(b.get(12..16)?.try_into().ok()?) as u64, u32::from_be_bytes(b.get(16..20)?.try_into().ok()?) as u64),
+            };
+            return (scale > 0).then(|| (dur * 1000 / scale) as i64);
+        }
+        if size < 8 {
+            return None;
+        }
+        i += size;
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +192,52 @@ impl Store {
         v.push(c);
         v.sort_by_key(|c| c.start_ms);
         self.save_chunks(&v)
+    }
+
+    /// Put finished chunk files that are missing from the index back in it.
+    /// A chunk drops out of the index when writing the index fails (another
+    /// program holding it); its footage was then never attached to its game
+    /// and later deleted as a stray. Times come from the file: it ends when it
+    /// was last written, and starts its duration before that. Files still
+    /// being written have no movie header yet and are left alone.
+    pub fn reindex_strays(&self) -> Result<Vec<ChunkRef>> {
+        let mut v = self.load_chunks();
+        let known: std::collections::HashSet<String> = v.iter().map(|c| c.file.clone()).collect();
+        let mut found = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.chunks_dir()) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".mp4") || known.contains(&name) {
+                    continue;
+                }
+                let Some(dur) = mp4_duration_ms(&e.path()) else { continue };
+                let Some(end_ms) = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64) else {
+                    continue;
+                };
+                found.push(ChunkRef { file: name, start_ms: end_ms - dur, end_ms });
+            }
+        }
+        if !found.is_empty() {
+            for c in &found {
+                log::info!("chunk {} was missing from the index: added back", c.file);
+            }
+            v.extend(found.iter().cloned());
+            v.sort_by_key(|c| c.start_ms);
+            self.save_chunks(&v)?;
+        }
+        Ok(found)
+    }
+
+    /// Attach footage that is on disk but missing from finished reports
+    /// (chunks put back in the index after the report was saved).
+    pub fn heal_attachments(&self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for mut s in self.list_sessions() {
+            if s.ended_ms.is_some() && self.attach_chunks(&mut s) && self.save_session(&s).is_ok() {
+                changed.push(s.id);
+            }
+        }
+        changed
     }
 
     // ---------------------------------------------------------- sessions
@@ -334,6 +460,17 @@ impl Store {
     /// Delete chunks not referenced by any session, that ended before
     /// `now - keep_ms` and don't overlap `protect` (the live session window).
     pub fn prune_unreferenced(&self, now: i64, protect: Option<(i64, i64)>, keep_ms: i64) -> Result<usize> {
+        // Finished chunks missing from the index go back in first, so the
+        // ones inside a game are kept and attached instead of deleted.
+        match self.reindex_strays() {
+            Ok(found) if !found.is_empty() => {
+                for id in self.heal_attachments() {
+                    log::info!("report {id}: missing footage attached");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("re-indexing chunks: {e:#}"),
+        }
         let sessions = self.list_sessions();
         let referenced: std::collections::HashSet<String> = sessions.iter().flat_map(|s| s.chunks.iter().map(|c| c.file.clone())).collect();
         let mut chunks = self.load_chunks();
@@ -351,11 +488,13 @@ impl Store {
         });
         self.save_chunks(&chunks)?;
         // Stray mp4s that never made it into the index (e.g. after a crash) and are old.
+        // Finished ones were put back in the index above; what's left is
+        // unreadable (no movie header): a crash mid-chunk.
         if let Ok(rd) = fs::read_dir(self.chunks_dir()) {
             let known: std::collections::HashSet<String> = chunks.iter().map(|c| c.file.clone()).collect();
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with(".mp4") && !known.contains(&name) && !referenced.contains(&name) {
+                if name.ends_with(".mp4") && !known.contains(&name) && !referenced.contains(&name) && mp4_duration_ms(&e.path()).is_none() {
                     let age = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0);
                     if age > 3600 {
                         let _ = fs::remove_file(e.path());
@@ -422,6 +561,71 @@ mod tests {
         let d = std::env::temp_dir().join(format!("finals_store_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    /// A minimal finished MP4: ftyp, mdat, then moov with a v0 mvhd.
+    fn fake_mp4(duration_ms: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        let boxed = |kind: &[u8], body: &[u8]| {
+            let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(kind);
+            v.extend_from_slice(body);
+            v
+        };
+        b.extend(boxed(b"ftyp", b"isom\0\0\0\0"));
+        b.extend(boxed(b"mdat", &[0u8; 5000]));
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&duration_ms.to_be_bytes());
+        b.extend(boxed(b"moov", &boxed(b"mvhd", &mvhd)));
+        b
+    }
+
+    #[test]
+    fn mp4_duration_from_movie_header() {
+        let d = tmpdir("dur");
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("a.mp4");
+        fs::write(&p, fake_mp4(120_000)).unwrap();
+        assert_eq!(mp4_duration_ms(&p), Some(120_000));
+        // Still being written: no moov yet.
+        let mut partial = fake_mp4(120_000);
+        partial.truncate(5_100);
+        fs::write(&p, partial).unwrap();
+        assert_eq!(mp4_duration_ms(&p), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unindexed_chunks_are_put_back_and_attached_not_deleted() {
+        let d = tmpdir("stray");
+        let st = Store::new(&d).unwrap();
+        // A chunk whose index write failed: on disk, not in index.json.
+        let f = "2026-12-12_00-28-46-516.mp4";
+        fs::write(st.chunk_path(f), fake_mp4(120_000)).unwrap();
+        let end = fs::metadata(st.chunk_path(f)).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        // Its game was saved without it.
+        let mut s = Session::new(end - 300_000, "x");
+        s.ended_ms = Some(end + 60_000);
+        st.save_session(&s).unwrap();
+        // Pruning (an hour later) re-indexes it and attaches it to its game
+        // instead of deleting it as a stray.
+        st.prune_unreferenced(end + 3_600_000, None, 60_000).unwrap();
+        assert!(st.chunk_path(f).exists());
+        let idx = st.load_chunks();
+        assert_eq!(idx.len(), 1);
+        assert_eq!((idx[0].start_ms, idx[0].end_ms), (end - 120_000, end));
+        assert_eq!(st.load_session(&s.id).unwrap().chunks.len(), 1);
+        assert!(st.heal_attachments().is_empty());
+        // A stray outside any game still goes with the rolling buffer.
+        let g = "2026-12-12_09-00-00-000.mp4";
+        fs::write(st.chunk_path(g), fake_mp4(30_000)).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+        fs::OpenOptions::new().write(true).open(st.chunk_path(g)).unwrap().set_modified(later).unwrap();
+        st.prune_unreferenced(end + 2 * 86_400_000, None, 60_000).unwrap();
+        assert!(!st.chunk_path(g).exists());
+        assert!(st.chunk_path(f).exists());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

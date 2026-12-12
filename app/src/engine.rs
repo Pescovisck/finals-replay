@@ -177,6 +177,12 @@ struct Engine {
     post_tx: Sender<(String, PostOutcome)>,
     last_post_check: Instant,
     post_attempts: std::collections::HashMap<String, u32>,
+    /// Finished chunks the index couldn't take yet (file held by another
+    /// program): retried until they're in, so no footage is left out.
+    pending_chunks: Vec<crate::session::ChunkRef>,
+    /// Reports that couldn't be saved yet, retried the same way.
+    pending_saves: Vec<crate::session::Session>,
+    last_retry: Instant,
 }
 
 enum PostOutcome {
@@ -259,12 +265,26 @@ impl Engine {
             post_tx,
             last_post_check: Instant::now(),
             post_attempts: Default::default(),
+            pending_chunks: Vec::new(),
+            pending_saves: Vec::new(),
+            last_retry: Instant::now(),
         };
         // Older reports that never had it (newest first).
         let mut pending: Vec<_> = e.store.list_sessions().into_iter().filter(crate::postmatch::pending).map(|s| (s.started_ms, s.id)).collect();
         pending.sort();
         e.post_queue.extend(pending.into_iter().rev().map(|(_, id)| id));
         e.recover_interrupted_sessions();
+        // Footage left out of the index (and so out of its report) by a
+        // failed index write: put it back and attach it.
+        match e.store.reindex_strays() {
+            Ok(found) if !found.is_empty() => {
+                for id in e.store.heal_attachments() {
+                    log::info!("report {id}: missing footage attached");
+                }
+            }
+            Ok(_) => {}
+            Err(err) => log::warn!("re-indexing chunks: {err:#}"),
+        }
         // Rebuild reports saved by older logic, fold results-screen echoes.
         for id in e.store.upgrade_sessions() {
             log::info!("report {id} rebuilt with the current logic");
@@ -326,6 +346,7 @@ impl Engine {
                             r.stop();
                         }
                         self.wait_for_chunks(Duration::from_secs(5));
+                        self.retry_pending();
                         if let Some(d) = self.diag.lock().as_mut() {
                             d.flush();
                         }
@@ -350,6 +371,10 @@ impl Engine {
             self.shared.want_record.store(want, Ordering::Relaxed);
             self.overhead_tick(now);
 
+            if self.last_retry.elapsed() >= Duration::from_secs(5) && (!self.pending_chunks.is_empty() || !self.pending_saves.is_empty()) {
+                self.last_retry = Instant::now();
+                self.retry_pending();
+            }
             if self.last_autosave.elapsed() >= Duration::from_secs(20) {
                 self.last_autosave = Instant::now();
                 self.store.mark_coverage(now);
@@ -482,8 +507,9 @@ impl Engine {
             match ev {
                 CaptureEvent::ChunkStarted { .. } => {}
                 CaptureEvent::ChunkFinished(c) => {
-                    if let Err(e) = self.store.add_chunk(c) {
-                        self.err(format!("chunk index: {e:#}"));
+                    if let Err(e) = self.store.add_chunk(c.clone()) {
+                        self.err(format!("chunk index (will retry): {e:#}"));
+                        self.pending_chunks.push(c);
                     }
                     self.attach_recent_chunks();
                     self.prune_buffer();
@@ -651,7 +677,9 @@ impl Engine {
         self.shared.cut_request.store(true, Ordering::Relaxed);
         self.store.attach_chunks(&mut s);
         if let Err(e) = self.store.save_session(&s) {
-            self.err(format!("saving report: {e:#}"));
+            self.err(format!("saving report (will retry): {e:#}"));
+            self.pending_saves.retain(|x| x.id != s.id);
+            self.pending_saves.push(s.clone());
         }
         self.recent_saved.push_back((s.id.clone(), now));
         self.post_queue.retain(|x| *x != s.id);
@@ -726,6 +754,35 @@ impl Engine {
             let _ = tx.send((id, out));
             busy.store(false, Ordering::Relaxed);
         });
+    }
+
+    /// Retry index entries and reports whose write failed earlier.
+    fn retry_pending(&mut self) {
+        let mut added = false;
+        for c in std::mem::take(&mut self.pending_chunks) {
+            match self.store.add_chunk(c.clone()) {
+                Ok(()) => {
+                    log::info!("chunk {} added to the index on retry", c.file);
+                    added = true;
+                }
+                Err(_) => self.pending_chunks.push(c),
+            }
+        }
+        for mut s in std::mem::take(&mut self.pending_saves) {
+            self.store.attach_chunks(&mut s);
+            match self.store.save_session(&s) {
+                Ok(()) => {
+                    log::info!("report {} saved on retry", s.id);
+                    (self.on_event)(EngineEvent::SessionSaved(s.id.clone()));
+                }
+                Err(_) => self.pending_saves.push(s),
+            }
+        }
+        if added {
+            for id in self.store.heal_attachments() {
+                (self.on_event)(EngineEvent::SessionUpdated(id));
+            }
+        }
     }
 
     /// Attach newly finished chunks to sessions that just ended.
