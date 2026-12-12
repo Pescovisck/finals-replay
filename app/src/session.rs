@@ -589,6 +589,9 @@ pub struct SessionManager {
     pub phase: Phase,
     player: String,
     last_inmatch: i64,
+    /// Last gameplay read (elim, death, killfeed...). Keeps a round open
+    /// when its HUD isn't being recognised (a mode whose HUD reads differ).
+    last_play: i64,
     last_menu: i64,
     menu_since: Option<i64>,
     pending_round: Option<(String, Option<u8>, i64)>,
@@ -624,6 +627,7 @@ impl SessionManager {
             phase: Phase::Idle,
             player: player.to_string(),
             last_inmatch: i64::MIN / 2,
+            last_play: i64::MIN / 2,
             last_menu: i64::MIN / 2,
             menu_since: None,
             pending_round: None,
@@ -845,6 +849,7 @@ impl SessionManager {
             if self.just_finished(t) {
                 return out;
             }
+            self.last_play = self.last_play.max(t);
         }
         match sig {
             Signal::InMatch { t, clock } => {
@@ -1108,8 +1113,15 @@ impl SessionManager {
 
     pub fn tick(&mut self, now: i64) -> Vec<Action> {
         let mut out = Vec::new();
-        if self.phase == Phase::InMatch && now - self.last_inmatch > NO_HUD_MATCH_END_MS {
-            self.end_match(self.last_inmatch + 5_000, None, None, &mut out);
+        if self.phase == Phase::InMatch {
+            // A round started by gameplay reads (no HUD read yet) lives from
+            // its start and its play, not from an old HUD read: ending it at
+            // once split one game into dozens of empty rounds.
+            let started = self.session.as_ref().and_then(|s| s.matches.last()).map(|m| m.started_ms).unwrap_or(i64::MIN / 2);
+            let alive = self.last_inmatch.max(self.last_play).max(started);
+            if now - alive > NO_HUD_MATCH_END_MS {
+                self.end_match(alive + 5_000, None, None, &mut out);
+            }
         }
         if self.session.is_some() && !self.finalize_requested {
             let reason = if let Some((at, r)) = &self.finalize_at {
@@ -1146,7 +1158,9 @@ impl SessionManager {
     pub fn finalize(&mut self, now: i64, reason: FinalizeReason) -> Option<Session> {
         let mut out = Vec::new();
         if self.phase == Phase::InMatch {
-            let end = if reason == FinalizeReason::GameClosed { now } else { self.last_inmatch.min(now) + 5_000 };
+            let started = self.session.as_ref().and_then(|s| s.matches.last()).map(|m| m.started_ms).unwrap_or(i64::MIN / 2);
+            let alive = self.last_inmatch.max(self.last_play).max(started);
+            let end = if reason == FinalizeReason::GameClosed { now } else { alive.min(now) + 5_000 };
             self.end_match(end.min(now), None, None, &mut out);
         }
         let mut s = self.session.take()?;
@@ -1810,6 +1824,36 @@ mod tests {
         assert_eq!(s.matches.len(), 2);
         assert_eq!(s.matches[1].label, "Round 2");
         assert_eq!(s.matches[1].started_ms, 400_000);
+    }
+
+    #[test]
+    fn game_without_hud_reads_stays_one_round() {
+        // A mode whose HUD isn't recognised: only elims and deaths come in.
+        // Each one used to open a round that the next tick closed again
+        // (37 empty rounds in one Point Break game).
+        let mut m = sm();
+        hud(&mut m, 0, 10_000);
+        m.tick(10_000 + NO_HUD_MATCH_END_MS + 1);
+        let _ = m.finalize(200_000, FinalizeReason::BackToMenu);
+        let start = 600_000;
+        for i in 0..30 {
+            let t = start + i * 20_000;
+            if i % 2 == 0 {
+                m.on_signal(&Signal::Elim { t, victim: None, source: Source::Popup, confidence: 0.7 });
+            } else {
+                m.on_signal(&Signal::Death { t, killer: None, source: Source::DeathScreen, confidence: 0.9 });
+            }
+            for now in (t..t + 20_000).step_by(1_000) {
+                m.tick(now);
+            }
+        }
+        let s = m.session.as_ref().unwrap();
+        assert_eq!(s.matches.len(), 1);
+        assert_eq!(m.phase, Phase::InMatch);
+        let last = start + 29 * 20_000;
+        m.tick(last + NO_HUD_MATCH_END_MS + 1);
+        let s = m.session.as_ref().unwrap();
+        assert_eq!(s.matches[0].ended_ms, Some(last + 5_000));
     }
 
     #[test]
