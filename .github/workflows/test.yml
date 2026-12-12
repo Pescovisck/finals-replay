@@ -29,6 +29,9 @@ jobs:
         with:
           workspaces: app
 
+      # capture_device_has_video_support needs a real graphics card; GitHub's
+      # Windows runners only have the software adapter (Microsoft Basic Render
+      # Driver, no video support). It still runs with a plain local cargo test.
       - name: cargo test --lib
         working-directory: app
-        run: cargo test --lib --locked
+        run: cargo test --lib --locked -- --exact --skip capture::tests::capture_device_has_video_support
