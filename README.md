@@ -83,7 +83,8 @@ text recognition) and WebView2 (included with Windows 11).
 | Games to record | All | All, ranked only, or a custom set of modes |
 | Storage limit | 40 GB | |
 | Recordings folder | `%USERPROFILE%\Videos\Finals Replay` | |
-| Game audio | On | System audio (no microphone) |
+| Game audio | On | System audio |
+| Microphone | Off | Mixes a microphone into the recording when game audio is on. Pick the device (or the Windows default), set its volume from 0 to 200%, and use Test to hear it back |
 | Check for new versions | On | Asks GitHub for the latest release at launch and every 6 hours |
 | Capture engine | Hardware | Standard is the fallback, and is used automatically if Hardware fails or its footage doesn't play back on your graphics card |
 
