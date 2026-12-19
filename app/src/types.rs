@@ -157,6 +157,10 @@ pub enum Signal {
     },
     RoundBanner { t: i64, label: String, number: Option<u8> },
     Mode { t: i64, name: String, tournament: bool },
+    /// The mode named by the in-match scoreboard's heading, the game's own
+    /// name for it (event modes too: "JINGLE BLAST"). Weaker than `Mode`:
+    /// it only names a game no other screen named.
+    ModeHeading { t: i64, name: String },
     Elim { t: i64, victim: Option<String>, source: Source, confidence: f32 },
     Death { t: i64, killer: Option<String>, source: Source, confidence: f32 },
     Assist { t: i64 },
@@ -211,6 +215,7 @@ impl Signal {
             Signal::InMatch { t, .. }
             | Signal::RoundBanner { t, .. }
             | Signal::Mode { t, .. }
+            | Signal::ModeHeading { t, .. }
             | Signal::Elim { t, .. }
             | Signal::Death { t, .. }
             | Signal::Assist { t }

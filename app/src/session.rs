@@ -329,7 +329,7 @@ impl Session {
         // The mode is read from the loading screen or the results screens;
         // when both were missed, a single round with three teams can only be
         // Quick Cash (Bank It and tournaments have four, others two).
-        if self.mode.is_none() && !self.private && !self.tournament && self.ranked.is_none() && self.matches.len() == 1 && self.matches[0].ended_ms.is_some() && self.matches[0].lobby.teams.len() == 3 {
+        if self.mode.is_none() && !self.private && !self.tournament && self.ranked.is_none() && self.matches.len() == 1 && self.matches[0].ended_ms.is_some() && real_team_count(&self.matches[0].lobby) == 3 {
             self.mode = Some("Quick Cash".into());
         }
         if self.map.is_none() {
@@ -911,6 +911,20 @@ impl SessionManager {
                     self.pending_mode = Some((name.clone(), *tournament, *t));
                 }
             }
+            // Only for a game no loading screen or results header named, so
+            // a later read of those still wins.
+            Signal::ModeHeading { t, name } => match self.session.as_mut() {
+                Some(s) if s.mode.is_none() && !s.private => {
+                    log::info!("mode: {name} (scoreboard heading)");
+                    s.mode = Some(name.clone());
+                }
+                Some(_) => {}
+                None => {
+                    if self.pending_mode.is_none() {
+                        self.pending_mode = Some((name.clone(), false, *t));
+                    }
+                }
+            },
             Signal::Elim { t, victim, source, confidence } => {
                 let i = self.match_for_event(*t, &mut out);
                 self.session.as_mut().unwrap().push_event(i, *t, EventKind::Elim, victim.clone(), *source, *confidence);
@@ -1205,6 +1219,13 @@ pub struct ClockTrack {
 }
 
 /// `b` can follow `a` on the same running clock.
+/// Teams in a round's lobby, leaving out a "team" of one: a misread name
+/// put in a colour of its own (it made a 6v6 event game look like a
+/// three-team Quick Cash).
+fn real_team_count(lobby: &crate::lobby::Lobby) -> usize {
+    lobby.teams.iter().filter(|t| t.players.len() >= 2).count()
+}
+
 /// Quick Cash's match clock at the start (18:03, give or take the intro).
 pub const QUICK_CASH_CLOCK: i64 = 1_083;
 
@@ -1682,6 +1703,31 @@ mod tests {
         let r = s.ranked.as_ref().unwrap();
         assert_eq!((r.placement, r.base, r.rs_before), (Some(2), Some(996), Some(27_814)));
         assert_eq!(s.result, Some(EndKind::Out));
+    }
+
+    /// The scoreboard heading names a game nothing else named, and gives way
+    /// to a loading screen or results header read.
+    #[test]
+    fn scoreboard_heading_is_the_fallback_mode() {
+        let mut m = sm();
+        hud(&mut m, 1_000, 300_000);
+        m.on_signal(&Signal::ModeHeading { t: 100_000, name: "Jingle Blast".into() });
+        assert_eq!(m.session.as_ref().unwrap().mode.as_deref(), Some("Jingle Blast"));
+        m.on_signal(&Signal::Mode { t: 200_000, name: "Team Deathmatch".into(), tournament: false });
+        assert_eq!(m.session.as_ref().unwrap().mode.as_deref(), Some("Team Deathmatch"));
+        m.on_signal(&Signal::ModeHeading { t: 250_000, name: "Jingle Blast".into() });
+        assert_eq!(m.session.as_ref().unwrap().mode.as_deref(), Some("Team Deathmatch"), "a heading never overrides a read mode");
+    }
+
+    /// A misread name alone in a colour isn't a third team: two real teams
+    /// and a stray aren't Quick Cash.
+    #[test]
+    fn a_team_of_one_is_not_a_team() {
+        use crate::lobby::{Lobby, LobbyTeam};
+        let team = |slot: &str, n: usize| LobbyTeam { slot: slot.into(), players: (0..n).map(|i| format!("{slot}{i}")).collect(), ..Default::default() };
+        let lobby = |teams| Lobby { players: Vec::new(), teams, events: Vec::new(), team_count: 0 };
+        assert_eq!(real_team_count(&lobby(vec![team("blue", 6), team("pink", 7), team("orange", 1)])), 2);
+        assert_eq!(real_team_count(&lobby(vec![team("blue", 3), team("pink", 3), team("orange", 2)])), 3);
     }
 
     #[test]
