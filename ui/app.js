@@ -983,7 +983,7 @@ function evLabel(e, origin) {
     case "death":
       if (e.status === "inferred") return `Missed death <small>Scoreboard shows one between ${range}</small>`;
       if (e.team === "blue" && who && who === playerName(e.match || state.report?.view?.session?.matches?.[0] || {})) return `You eliminated yourself`;
-      return `${who ? nameHtml(who, e.team) : "Someone"} eliminated you`;
+      return `${who ? nameHtml(who, e.team) : "Someone"} eliminated you${e.team === "blue" && who ? ` <small>friendly fire</small>` : ""}`;
     case "assist": { const k = assistKill(e, e.match); return k ? `Assist <span class="arrow">·</span> ${nameHtml(k.killer, k.killer_team)} <span class="arrow">›</span> ${nameHtml(k.victim, k.victim_team)}` : "Assist"; }
     case "revive": return "Revive";
     case "bookmark": return esc(e.detail || "Bookmark");
@@ -1489,13 +1489,16 @@ function drawReplay(keep = null, hint = null) {
     });
   }
   // Who-was-it picker: the players it can have been (the other teams; for a
-  // death, also yourself: the map, your own explosives). Opening it plays the
-  // moment so it can be watched.
+  // death, also your teammates, whose gas and explosives hurt you, and
+  // yourself: the map, your own explosives). Opening it plays the moment so it
+  // can be watched.
   function openWho(row, e) {
     closeWho();
     const m = e.match || s.matches.find((x) => x.events.some((y) => y.id === e.id));
     const me = playerName(m);
-    const teams = (m?.lobby?.teams || []).filter((t) => !t.own);
+    const own = (m?.lobby?.teams || []).find((t) => t.own);
+    const mates = e.kind === "death" && own ? own.players.filter((n) => n !== me) : [];
+    const teams = (m?.lobby?.teams || []).filter((t) => !t.own).concat(mates.length ? [{ ...own, players: mates, name: "Your team" }] : []);
     const isCur = (n) => e.detail === n && !!e.team;
     const pick = (n, slot) => `<button class="wp-p ${isCur(n) ? "cur" : ""}" data-n="${esc(n)}"><i style="background:${teamRgb(slot)}"></i>${esc(n)}</button>`;
     let html = teams.map((t) => `<div class="wp-team"><div class="wp-th" style="color:${teamText(t.slot)}">${esc(t.name || teamLabel(m, t.slot))}</div>${t.players.map((n) => pick(n, t.slot)).join("")}</div>`).join("");

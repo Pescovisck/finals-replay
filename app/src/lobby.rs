@@ -60,6 +60,10 @@ pub struct KillRec {
     /// Duplicate read of another entry (e.g. a club tag read as the name).
     #[serde(default)]
     pub duplicate: bool,
+    /// A teammate eliminated you (their gas, their explosives): a same-team
+    /// row at the moment you died, not a revive.
+    #[serde(default)]
+    pub team_kill: bool,
 }
 
 /// One player row from a scoreboard read.
@@ -405,6 +409,10 @@ const TEAM_FALLBACK_SIM: f32 = 0.6;
 /// How long after your nameless elim popup a row with no killer read can
 /// still be that elim (frames are read about every two seconds).
 const KILLERLESS_ROW_MS: i64 = 4_000;
+/// A same-team row with you as the victim this close to one of your deaths
+/// is the teammate who eliminated you: a revive takes longer than this
+/// (the quickest seen, 5 s after the death).
+const TEAM_KILL_MS: i64 = 3_000;
 
 /// `frag` is what's left of `name` with its start or end cut off: a piece of
 /// it (3+ letters), or 5+ of its letters in order.
@@ -1160,6 +1168,8 @@ pub fn rebuild(m: &mut Match, player_name: &str) {
     };
 
     let my_deaths: Vec<i64> = m.events.iter().filter(|e| e.kind == EventKind::Death && !matches!(e.status, crate::session::EventStatus::Removed | crate::session::EventStatus::Duplicate | crate::session::EventStatus::Misread)).map(|e| e.t_ms).collect();
+    // Deaths seen as they happened (not a scoreboard's "somewhere in here").
+    let seen_deaths: Vec<i64> = m.events.iter().filter(|e| e.kind == EventKind::Death && matches!(e.status, crate::session::EventStatus::Confirmed | crate::session::EventStatus::Unverified)).map(|e| e.t_ms).collect();
     // Resolve kills.
     for k in m.kills.iter_mut().filter(|k| !k.team_wipe) {
         let selfish = k.killer_raw.trim().is_empty();
@@ -1187,6 +1197,17 @@ pub fn rebuild(m: &mut Match, player_name: &str) {
         if let (Some(a), Some(b2)) = (&k.killer_team, &k.victim_team) {
             k.revive = a == b2;
         }
+        // Friendly fire: a teammate's gas or explosives can eliminate you,
+        // and the row looks just like them reviving you. Galaxy Estates,
+        // 2026-12-19: death screen "SYNKAP" at 14:54, "Synkap_04 + you" a
+        // second later.
+        k.team_kill = k.revive
+            && ki.is_some_and(|i| !players[i].is_player)
+            && vi.is_some_and(|i| players[i].is_player)
+            && seen_deaths.iter().any(|d| (k.t_ms - d).abs() <= TEAM_KILL_MS);
+        if k.team_kill {
+            k.revive = false;
+        }
         k.player_involved = ki.map(|i| players[i].is_player).unwrap_or(false) || vi.map(|i| players[i].is_player).unwrap_or(false);
         k.team_involved = k.killer_team.as_deref() == Some(OWN_SLOT) || k.victim_team.as_deref() == Some(OWN_SLOT);
         // Junk: HUD text read as a killfeed row ("STANDARD ISSUE > SUNNY" on a
@@ -1210,6 +1231,7 @@ pub fn rebuild(m: &mut Match, player_name: &str) {
         k.self_kill = false;
         k.no_credit = false;
         if selfish {
+            k.team_kill = false;
             // Victim only: a self-elimination, coloured as the victim's team.
             k.self_kill = vi.is_some();
             k.duplicate |= vi.is_none();
@@ -1341,9 +1363,23 @@ pub fn rebuild(m: &mut Match, player_name: &str) {
             e.detail = Some(p.map(|p| p.name.clone()).unwrap_or(n));
             continue;
         }
-        // No friendly fire: a teammate is never your victim or your killer, so
-        // a name resolving to your own team is a misread.
+        // A teammate is your victim or your killer only by friendly fire,
+        // which shows as a same-team row at your death: otherwise a name
+        // resolving to your own team is a misread.
         let enemy = |i: &usize| players[*i].team.as_deref() != Some(OWN_SLOT) && !players[*i].is_player;
+        if e.kind == EventKind::Death && !e.raw_detail.as_deref().and_then(|r| resolve(r, &players)).is_some_and(|i| enemy(&i)) {
+            let by_mate = m
+                .kills
+                .iter()
+                .filter(|k| k.team_kill && !k.duplicate && (k.t_ms - e.t_ms).abs() <= TEAM_KILL_MS)
+                .min_by_key(|k| (k.t_ms - e.t_ms).abs())
+                .and_then(|k| k.killer.clone());
+            if let Some(n) = by_mate {
+                e.team = Some(OWN_SLOT.to_string());
+                e.detail = Some(n);
+                continue;
+            }
+        }
         // You as your own killer (zipline into the void, own explosives): a
         // self-elimination, shown in your team's colour.
         if e.kind == EventKind::Death {
@@ -1571,7 +1607,9 @@ pub fn rebuild(m: &mut Match, player_name: &str) {
         })
         .collect();
     for k in m.kills.iter().filter(|k| !k.revive && !k.team_wipe && !k.duplicate) {
-        if let Some(t) = teams.iter_mut().find(|t| Some(&t.slot) == k.killer_team.as_ref()) {
+        if k.team_kill {
+            // Your team's loss, not its elimination.
+        } else if let Some(t) = teams.iter_mut().find(|t| Some(&t.slot) == k.killer_team.as_ref()) {
             t.kills += 1;
         }
         if let Some(t) = teams.iter_mut().find(|t| Some(&t.slot) == k.victim_team.as_ref()) {
@@ -2180,6 +2218,28 @@ mod tests {
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert_eq!(shown[0], (42_000, "El-Cascadero", "Bighole"));
         assert_eq!((shown[1].0, shown[1].2), (119_000, "El-Cascadero"));
+    }
+
+    #[test]
+    fn teammate_can_eliminate_you() {
+        // Galaxy Estates, 2026-12-19: a teammate's gas. The death screen
+        // names them and their row follows a second later; that row is the
+        // kill, not a revive. A later pick-up by the same teammate still is.
+        let mut m = base();
+        m.roster_reads.push(scoreboard_read(1_000));
+        m.events.push(Event { id: 1, t_ms: 100_000, kind: EventKind::Death, detail: Some("BIGHOLE".into()), raw_detail: Some("BIGHOLE".into()), team: None, source: Source::DeathScreen, confidence: 0.8, status: EventStatus::Confirmed, range_start_ms: None, user_locked: false, user_who: None });
+        m.kills.push(kill(101_000, "Bighole", BLUE, "El-Cascadero", BLUE));
+        m.events.push(Event { id: 2, t_ms: 200_000, kind: EventKind::Death, detail: None, raw_detail: None, team: None, source: Source::Popup, confidence: 0.9, status: EventStatus::Confirmed, range_start_ms: None, user_locked: false, user_who: None });
+        m.kills.push(kill(208_000, "Bighole", BLUE, "El-Cascadero", BLUE));
+        rebuild(&mut m, "El-Cascadero");
+        let tk = m.kills.iter().find(|k| k.t_ms == 101_000).unwrap();
+        assert!(tk.team_kill && !tk.revive, "{tk:?}");
+        let rv = m.kills.iter().find(|k| k.t_ms == 208_000).unwrap();
+        assert!(rv.revive && !rv.team_kill, "{rv:?}");
+        let d = &m.events[0];
+        assert_eq!((d.detail.as_deref(), d.team.as_deref()), (Some("Bighole"), Some(OWN_SLOT)));
+        let blue = m.lobby.teams.iter().find(|t| t.own).unwrap();
+        assert_eq!((blue.kills, blue.deaths), (0, 1));
     }
 
     #[test]
