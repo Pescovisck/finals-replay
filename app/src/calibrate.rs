@@ -39,7 +39,7 @@ pub fn recalibrate(m: &mut Match) {
     let team_elims_by = |t: i64| {
         m.kills
             .iter()
-            .filter(|k| k.t_ms <= t + LATE_SLACK_MS && !k.revive && !k.duplicate && !k.team_wipe)
+            .filter(|k| k.t_ms <= t + LATE_SLACK_MS && !k.revive && !k.team_kill && !k.duplicate && !k.team_wipe)
             .filter(|k| k.killer_team.as_deref() == Some(crate::lobby::OWN_SLOT) && k.killer.is_some() && k.killer != me)
             .count() as i64
     };
