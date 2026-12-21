@@ -76,6 +76,10 @@ pub struct Status {
     pub engine_fallback: bool,
 }
 
+/// Process checks (one a second) that must miss the game in a row before it
+/// counts as closed.
+const GAME_GONE_AFTER_CHECKS: u32 = 4;
+
 pub enum Command {
     SettingsChanged(Settings),
     FinishSession,
@@ -159,6 +163,8 @@ struct Engine {
     ocr_ok: Arc<AtomicBool>,
     run: Option<CaptureRun>,
     game_running: bool,
+    /// Process checks in a row that didn't find the game while it was running.
+    game_missing: u32,
     last_game_check: Instant,
     capture_retry_at: Instant,
     recent_saved: VecDeque<(String, i64)>,
@@ -239,6 +245,7 @@ impl Engine {
             ocr_ok,
             run: None,
             game_running: false,
+            game_missing: 0,
             last_game_check: Instant::now() - Duration::from_secs(10),
             capture_retry_at: Instant::now(),
             recent_saved: VecDeque::new(),
@@ -415,6 +422,10 @@ impl Engine {
         let pid = game::find_process(&self.settings.game_process);
         match pid {
             Some(_pid) => {
+                if self.game_missing > 0 {
+                    log::info!("game process found again after {} missed check(s)", self.game_missing);
+                    self.game_missing = 0;
+                }
                 if !self.game_running {
                     self.game_running = true;
                     (self.on_event)(EngineEvent::GameDetected);
@@ -441,6 +452,16 @@ impl Engine {
             }
             None => {
                 if self.game_running {
+                    // One empty process list isn't proof the game closed: a
+                    // snapshot can fail or come back short. Ending the game on
+                    // it would split the report and pop the window up over
+                    // the game, so wait for a few misses in a row.
+                    self.game_missing += 1;
+                    if self.game_missing < GAME_GONE_AFTER_CHECKS {
+                        return;
+                    }
+                    self.game_missing = 0;
+                    log::info!("game closed");
                     self.game_running = false;
                     self.shared.want_record.store(false, Ordering::Relaxed);
                     if let Some(r) = self.run.take() {
