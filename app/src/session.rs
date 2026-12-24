@@ -642,6 +642,15 @@ pub const POST_END_GRACE_MS: i64 = 90_000;
 /// game: only the match HUD can start one within this window.
 pub const AFTER_GAME_QUIET_MS: i64 = 180_000;
 pub const MENU_FINALIZE_MS: i64 = 8_000;
+/// Killfeed rows that prove a game is on when the match clock can't be read
+/// (Point Break shows none): this many within the window, none of them just
+/// after a menu read (menu banners can read as a row).
+pub const FEED_PLAY_ROWS: usize = 3;
+pub const FEED_PLAY_WINDOW_MS: i64 = 20_000;
+pub const FEED_AFTER_MENU_MS: i64 = 10_000;
+/// How far back a game started from the killfeed reaches for its first
+/// rows and intro screen (well inside the 4-minute footage buffer).
+pub const FEED_BACKDATE_MS: i64 = 180_000;
 pub const MENU_STOP_RECORDING_MS: i64 = 20_000;
 
 pub struct SessionManager {
@@ -678,6 +687,12 @@ pub struct SessionManager {
     clock: ClockTrack,
     /// Map reads this session: (match index, name, count).
     map_votes: Vec<(usize, String, u32)>,
+    /// Coloured killfeed rows since the last menu read, while no match is on.
+    feed_rows: Vec<i64>,
+    /// Play read before any game was on (killfeed, popups), kept since the
+    /// last menu read: replayed into a game the killfeed starts.
+    early: Vec<Signal>,
+    replaying: bool,
 }
 
 impl SessionManager {
@@ -703,6 +718,9 @@ impl SessionManager {
             held: Vec::new(),
             clock: ClockTrack::default(),
             map_votes: Vec::new(),
+            feed_rows: Vec::new(),
+            early: Vec::new(),
+            replaying: false,
         }
     }
 
@@ -744,6 +762,8 @@ impl SessionManager {
                 }
             }
             self.session = Some(s);
+            self.feed_rows.clear();
+            self.early.clear();
             self.mode_in_match = false;
             self.finalize_requested = false;
             out.push(Action::SessionStarted);
@@ -751,11 +771,16 @@ impl SessionManager {
     }
 
     fn start_match(&mut self, t: i64, out: &mut Vec<Action>) {
-        self.ensure_session(t, out);
+        self.start_match_at(t, t - 5_000, out);
+    }
+
+    /// Start a match seen at `t` that began at `start`.
+    fn start_match_at(&mut self, t: i64, start: i64, out: &mut Vec<Action>) {
+        self.ensure_session(start.min(t), out);
         let pending_round = self.pending_round.take();
         let s = self.session.as_mut().unwrap();
         let prev_end = s.matches.last().and_then(|m| m.ended_ms).unwrap_or(i64::MIN / 2);
-        let mut start = (t - 5_000).max(prev_end);
+        let mut start = start.max(prev_end);
         let index = s.matches.len() as u32 + 1;
         let mut label = format!("Match {index}");
         if let Some((l, _n, rt)) = pending_round {
@@ -892,6 +917,45 @@ impl SessionManager {
         self.session.is_none() && t - self.last_finalized < AFTER_GAME_QUIET_MS && self.last_inmatch <= self.last_finalized
     }
 
+    /// A coloured killfeed row. A busy feed shows a game is on even when the
+    /// match clock can't be read (Point Break has none): without this such a
+    /// game only started at your first elim or death, minutes in, and play
+    /// before it (objectives, assists, revives, the feed) was lost.
+    fn feed_row(&mut self, t: i64, out: &mut Vec<Action>) {
+        let last_menu = self.last_menu;
+        if t - last_menu < FEED_AFTER_MENU_MS {
+            return;
+        }
+        self.feed_rows.retain(|&x| t - x <= FEED_PLAY_WINDOW_MS && x > last_menu);
+        self.feed_rows.push(t);
+        if self.feed_rows.len() < FEED_PLAY_ROWS {
+            return;
+        }
+        if self.phase == Phase::InMatch {
+            // Keeps a game with no clock on screen going.
+            self.last_inmatch = self.last_inmatch.max(t);
+            return;
+        }
+        if self.session.is_some() {
+            return;
+        }
+        // The game began at its first rows, or at the intro screen (mode and
+        // map) read before them.
+        let not_before = (t - FEED_BACKDATE_MS).max(self.last_finalized).max(last_menu);
+        let rows = self.early.iter().filter(|s| matches!(s, Signal::Kill { .. })).map(|s| s.t());
+        let intro = [self.pending_mode.as_ref().map(|m| m.2), self.pending_map.as_ref().map(|m| m.1)];
+        let start = rows.chain(intro.into_iter().flatten()).filter(|&x| x >= not_before).min().unwrap_or(t).min(t);
+        log::info!("killfeed shows a game on with no match clock read: starting it {} s back", (t - start) / 1000);
+        let early = std::mem::take(&mut self.early);
+        self.start_match_at(t, start, out);
+        self.last_inmatch = t;
+        self.replaying = true;
+        for s in early.into_iter().filter(|s| s.t() >= start) {
+            out.extend(self.on_signal(&s));
+        }
+        self.replaying = false;
+    }
+
     pub fn on_signal(&mut self, sig: &Signal) -> Vec<Action> {
         let mut out = Vec::new();
         let gameplay = matches!(
@@ -905,6 +969,14 @@ impl SessionManager {
                     self.held.push(sig.clone());
                 }
                 return out;
+            }
+            if let Signal::Kill { killer, killer_rgb, victim_rgb, second: false, .. } = sig {
+                if !self.replaying && !killer.is_empty() && (killer_rgb.is_some() || victim_rgb.is_some()) {
+                    self.feed_row(t, &mut out);
+                }
+            }
+            if self.session.is_none() && !self.replaying && self.early.len() < 500 {
+                self.early.push(sig.clone());
             }
             if self.just_finished(t) {
                 return out;
@@ -1155,6 +1227,8 @@ impl SessionManager {
             }
             Signal::Menu { t } => {
                 self.last_menu = *t;
+                self.feed_rows.clear();
+                self.early.clear();
                 if self.menu_since.is_none() {
                     self.menu_since = Some(*t);
                 }
@@ -1249,6 +1323,8 @@ impl SessionManager {
     pub fn reset_for_game_exit(&mut self) {
         self.phase = Phase::Idle;
         self.menu_since = None;
+        self.feed_rows.clear();
+        self.early.clear();
     }
 }
 
@@ -1656,6 +1732,80 @@ mod tests {
             m.on_signal(&Signal::InMatch { t, clock: None });
             t += 1000;
         }
+    }
+
+    fn feed(m: &mut SessionManager, t: i64, killer: &str, victim: &str) {
+        m.on_signal(&Signal::Kill { t, killer: killer.into(), victim: victim.into(), killer_rgb: Some([0, 133, 196]), victim_rgb: Some([194, 10, 47]), second: false });
+    }
+
+    #[test]
+    fn game_with_no_clock_starts_from_the_killfeed() {
+        // Point Break 2026-12-18: no match clock on screen, so the game only
+        // started at the first elim, 4 minutes in; the opening objectives,
+        // an assist and the feed before it were lost.
+        let mut m = sm();
+        m.on_signal(&Signal::Menu { t: 0 });
+        m.on_signal(&Signal::Mode { t: 14_000, name: "Point Break".into(), tournament: false });
+        feed(&mut m, 21_000, "oaunww", "monu");
+        m.on_signal(&Signal::Assist { t: 73_000 });
+        feed(&mut m, 61_000, "snowy", "PoolOwarini");
+        assert!(m.session.is_none(), "two rows a long way apart are no proof");
+        feed(&mut m, 74_000, "Metal", "ScatapusRex");
+        feed(&mut m, 87_000, "NODNARB", "Retcid");
+        feed(&mut m, 90_000, "P0010warini", "NODNARB");
+        let s = m.session.as_ref().expect("busy killfeed starts the game");
+        assert_eq!(s.mode.as_deref(), Some("Point Break"));
+        assert_eq!(s.matches.len(), 1);
+        assert_eq!(s.matches[0].started_ms, 14_000, "from the intro screen");
+        assert_eq!(s.matches[0].kills.len(), 5, "the rows before it are kept");
+        assert_eq!(s.matches[0].events.iter().filter(|e| e.kind == EventKind::Assist).count(), 1);
+        assert_eq!(m.phase, Phase::InMatch);
+        // The feed keeps it going with no clock read.
+        for i in 0..20 {
+            feed(&mut m, 100_000 + i * 8_000, &format!("k{i}"), &format!("v{i}"));
+        }
+        assert!(m.tick(250_000 + 100_000).is_empty());
+        assert_eq!(m.phase, Phase::InMatch);
+    }
+
+    #[test]
+    fn killfeed_rows_around_menus_start_nothing() {
+        // Menu banners read as rows ("ooooe > COLLECTION EVENT").
+        let mut m = sm();
+        for t in (0..60_000).step_by(1000) {
+            m.on_signal(&Signal::Menu { t });
+            if t % 5000 == 0 {
+                feed(&mut m, t + 500, "ooooe", "COLLECTION EVENT");
+            }
+        }
+        assert!(m.session.is_none());
+    }
+
+    #[test]
+    fn game_with_no_clock_right_after_another_keeps_its_elims() {
+        // Point Break 2026-12-16, three minutes after a Quick Cash: its first
+        // two elims came inside the after-game quiet time and were dropped,
+        // as no match clock was ever read to show a new game was on.
+        let mut m = sm();
+        hud(&mut m, 0, 100_000);
+        m.on_signal(&Signal::MatchEnd { t: 101_000, kind: EndKind::Out, text: "DEFEATED".into() });
+        for t in (110_000..125_000).step_by(1000) {
+            m.on_signal(&Signal::Menu { t });
+        }
+        m.tick(125_000);
+        assert!(m.finalize(125_000, FinalizeReason::BackToMenu).is_some());
+        for t in (150_000..170_000).step_by(1000) {
+            m.on_signal(&Signal::Menu { t });
+        }
+        m.on_signal(&Signal::Mode { t: 185_000, name: "Point Break".into(), tournament: false });
+        feed(&mut m, 200_000, "a", "b");
+        m.on_signal(&Signal::Elim { t: 203_000, victim: Some("POWERFULCHANNEL".into()), source: Source::Killfeed, confidence: 0.9 });
+        feed(&mut m, 205_000, "c", "d");
+        feed(&mut m, 210_000, "e", "f");
+        m.on_signal(&Signal::Elim { t: 224_000, victim: Some("POWERFULCHANNEL".into()), source: Source::Killfeed, confidence: 0.9 });
+        let s = m.session.as_ref().expect("a new game");
+        assert_eq!(s.matches[0].started_ms, 185_000);
+        assert_eq!(s.matches[0].events.iter().filter(|e| e.kind == EventKind::Elim).count(), 2);
     }
 
     #[test]
