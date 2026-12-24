@@ -730,6 +730,15 @@ fn main() {
                     // Popping up while the game is open would steal focus from
                     // it, so the window comes back once THE FINALS closes, on
                     // that session's last game, if it was tucked away.
+                    // Never pop up over the game: if it's still (or again)
+                    // running, leave the window where it is.
+                    if let Some(st) = h2.try_state::<AppState>() {
+                        let exe = st.settings.lock().game_process.clone();
+                        if finals_core::game::find_process(&exe).is_some() {
+                            log::info!("game still running, not showing the window");
+                            return;
+                        }
+                    }
                     let Some(id) = last_game.lock().take() else { return };
                     let away = match h2.get_webview_window("main") {
                         Some(w) => !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false),
