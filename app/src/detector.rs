@@ -99,6 +99,9 @@ pub struct Detector {
     last_place_t: i64,
     last_menu_rs: (i32, i64),
     last_mode: (String, i64),
+    /// Scoreboard heading read last (an unconfirmed one), and the one last sent.
+    heading_cand: (String, i64),
+    last_heading: (String, i64),
     /// When a private-match screen was last read.
     last_private: i64,
     last_map: (String, i64),
@@ -164,6 +167,8 @@ impl Detector {
             last_place_t: i64::MIN / 2,
             last_menu_rs: (0, i64::MIN / 2),
             last_mode: (String::new(), i64::MIN / 2),
+            heading_cand: (String::new(), i64::MIN / 2),
+            last_heading: (String::new(), i64::MIN / 2),
             last_private: i64::MIN / 2,
             last_map: (String::new(), i64::MIN / 2),
             last_end: HashMap::new(),
@@ -395,6 +400,9 @@ impl Detector {
         }
         if Self::in_regions(&rules.match_end_regions, region) && !menu_now {
             self.detect_match_end(t, &lines, &mut out);
+        }
+        if region == "full" && !menu_now && count_headers(&self.prof, &lines) >= rules.scoreboard_min_headers {
+            self.detect_heading_mode(t, &lines, &mut out);
         }
         // While the row-by-row read works, the full-screen read only gives the
         // team labels and cash.
@@ -849,6 +857,48 @@ impl Detector {
             self.last_private = t;
             return;
         }
+    }
+
+    /// The scoreboard's heading, top left over "SCOREBOARD": the mode by the
+    /// game's own name, event modes included ("JINGLE BLAST"), which no list
+    /// of modes keeps up with. Two agreeing reads name it.
+    fn detect_heading_mode(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
+        let Some(text) = lines.iter().find_map(|l| self.heading_text(l)) else { return };
+        let name = match known_mode(&text) {
+            // Tournaments and private matches have their own handling.
+            Some((n, tournament)) if tournament || n == crate::session::PRIVATE_MATCH => return,
+            Some((n, _)) => n.to_string(),
+            None => title_case(&text),
+        };
+        let agreed = self.heading_cand.0 == name && t - self.heading_cand.1 < 10_000;
+        self.heading_cand = (name.clone(), t);
+        if !agreed {
+            return;
+        }
+        if !(self.last_heading.0 == name && t - self.last_heading.1 < 60_000) {
+            out.push(Signal::ModeHeading { t, name: name.clone() });
+        }
+        self.last_heading = (name, t);
+    }
+
+    /// A line that can be the scoreboard heading: at the top left, a few
+    /// words of letters, not a screen title or a round banner.
+    fn heading_text(&self, l: &OcrLine) -> Option<String> {
+        let first = l.words.first()?;
+        if first.x >= 0.12 || first.y >= 0.1 || l.words.len() > 4 {
+            return None;
+        }
+        let u = l.text.trim();
+        let letters = u.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        if !(4..=24).contains(&u.len()) || letters < 4 || !u.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+            return None;
+        }
+        const TITLES: [&str; 8] = ["SCOREBOARD", "SETTINGS", "MATCHSUMMARY", "CONTRACTS", "LOADOUT", "CAREER", "SPECTATING", "RESULTS"];
+        let k = norm_alnum(u);
+        if TITLES.iter().any(|w| k.contains(w)) || self.prof.round_banner.iter().any(|r| r.is_match(u)) {
+            return None;
+        }
+        Some(u.to_string())
     }
 
     fn detect_banners(&mut self, t: i64, lines: &[OcrLine], out: &mut Vec<Signal>) {
@@ -2749,6 +2799,49 @@ mod tests {
         assert!(!s.iter().any(|x| matches!(x, Signal::Mode { tournament: true, .. })), "{s:?}");
         assert!(s.iter().any(|x| matches!(x, Signal::Mode { name, .. } if name == "Quick Cash")), "{s:?}");
         assert!(s.iter().any(|x| matches!(x, Signal::Map { name, .. } if name == "Galaxy Estates")), "{s:?}");
+    }
+
+    /// An in-match scoreboard as the game shows it: the mode's heading top
+    /// left, the stat headings, your row.
+    fn headed_board(heading: &[&str]) -> Vec<OcrLine> {
+        let mut x = 0.045;
+        let words = heading.iter().map(|h| { let wd = 0.012 * h.len() as f32; let r = hw(h, x, 0.02, wd); x += wd + 0.01; r }).collect();
+        let mut l = vec![line(words), line(vec![w("SCOREBOARD", 0.045, 0.075, 0.07)])];
+        l.extend(scoreboard_lines("8", "5"));
+        l
+    }
+
+    fn headings_in(s: &[Signal]) -> Vec<String> {
+        s.iter().filter_map(|x| match x { Signal::ModeHeading { name, .. } => Some(name.clone()), _ => None }).collect()
+    }
+
+    /// Event modes (Jingle Blast, a 6v6 deathmatch) are named by the
+    /// scoreboard heading, once two reads agree.
+    #[test]
+    fn scoreboard_heading_names_event_mode() {
+        let mut d = det();
+        assert!(headings_in(&d.feed(&obs(1_000, "full", headed_board(&["JINGLE", "BLAST"])))).is_empty(), "one read isn't enough");
+        assert_eq!(headings_in(&d.feed(&obs(2_000, "full", headed_board(&["JINGLE", "BLAST"])))), vec!["Jingle Blast"]);
+        assert!(headings_in(&d.feed(&obs(3_000, "full", headed_board(&["JINGLE", "BLAST"])))).is_empty(), "sent once");
+        // Known modes keep their stored names.
+        let mut d = det();
+        d.feed(&obs(1_000, "full", headed_board(&["TEAM", "DEATHMATCH"])));
+        assert_eq!(headings_in(&d.feed(&obs(2_000, "full", headed_board(&["TEAMDEATHMATCH"])))), vec!["Team Deathmatch"]);
+    }
+
+    /// No heading without a scoreboard, and none from titles, round banners
+    /// or tournament modes (those have their own reads).
+    #[test]
+    fn scoreboard_heading_needs_a_board() {
+        let mut d = det();
+        let bare = || vec![line(vec![hw("JINGLE", 0.045, 0.02, 0.07), hw("BLAST", 0.12, 0.02, 0.06)])];
+        d.feed(&obs(1_000, "full", bare()));
+        assert!(headings_in(&d.feed(&obs(2_000, "full", bare()))).is_empty());
+        for h in [&["SETTINGS"][..], &["ROUND", "2"], &["RANKED", "CASHOUT"], &["PRIVATE", "MATCH"], &["MATCH", "SUMMARY"]] {
+            let mut d = det();
+            d.feed(&obs(1_000, "full", headed_board(h)));
+            assert!(headings_in(&d.feed(&obs(2_000, "full", headed_board(h)))).is_empty(), "{h:?}");
+        }
     }
 
     fn modes_in(s: &[Signal]) -> Vec<(String, bool)> {
