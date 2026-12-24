@@ -5,7 +5,7 @@
 use std::path::Path;
 
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-pub const VALUE_NAME: &str = "Finals Replay";
+pub const VALUE_NAME: &str = "VSHUB Clips";
 /// Passed by the Run entry: start in the tray without opening the window.
 pub const TRAY_ARG: &str = "--tray";
 
@@ -54,8 +54,8 @@ mod tests {
 
     #[test]
     fn run_entry_quotes_the_path_and_asks_for_the_tray() {
-        let cmd = command_line(Path::new(r"C:\Users\A B\AppData\Local\Finals Replay\finals-replay.exe"));
-        assert_eq!(cmd, r#""C:\Users\A B\AppData\Local\Finals Replay\finals-replay.exe" --tray"#);
+        let cmd = command_line(Path::new(r"C:\Users\A B\AppData\Local\VSHUB Clips\vshub-clips.exe"));
+        assert_eq!(cmd, r#""C:\Users\A B\AppData\Local\VSHUB Clips\vshub-clips.exe" --tray"#);
         assert!(started_in_tray(["x.exe", "--tray"]));
         assert!(!started_in_tray(["x.exe", "--overhead-test"]));
     }

@@ -835,8 +835,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "finals-replay"
-version = "0.5.0"
+name = "vshub-clips"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",

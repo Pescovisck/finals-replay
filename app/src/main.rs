@@ -137,6 +137,12 @@ struct SessionView {
     live: bool,
 }
 
+/// A game still being played: ours, or one Finals Replay is recording (its
+/// report has no end yet).
+fn is_live(s: &Session, live_id: Option<&str>) -> bool {
+    live_id == Some(s.id.as_str()) || (!engine::RECORDS && s.ended_ms.is_none())
+}
+
 fn session_view(store: &Store, s: Session, live_id: Option<&str>) -> SessionView {
     let chunks = s
         .chunks
@@ -146,7 +152,7 @@ fn session_view(store: &Store, s: Session, live_id: Option<&str>) -> SessionView
             ChunkView { file: c.file.clone(), exists: p.exists(), path: p.to_string_lossy().to_string(), start_ms: c.start_ms, end_ms: c.end_ms }
         })
         .collect();
-    let live = live_id == Some(s.id.as_str());
+    let live = is_live(&s, live_id);
     SessionView { session: s, chunks, live }
 }
 
@@ -157,6 +163,12 @@ fn live_id(state: &AppState) -> Option<String> {
 #[tauri::command]
 fn get_status(state: State<AppState>) -> Option<Status> {
     state.engine.status.lock().clone()
+}
+
+/// Whether this app records, or shows what Finals Replay recorded.
+#[tauri::command]
+fn records() -> bool {
+    engine::RECORDS
 }
 
 #[tauri::command]
@@ -201,7 +213,7 @@ fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> 
     let s = settings.sanitized();
     std::fs::create_dir_all(&s.recordings_dir).map_err(|e| format!("Recordings folder: {e}"))?;
     s.save().map_err(|e| e.to_string())?;
-    if let Err(e) = finals_core::autostart::apply(s.start_with_windows) {
+    if let Err(e) = finals_core::autostart::apply(engine::RECORDS && s.start_with_windows) {
         log::warn!("start with Windows: {e}");
     }
     let _ = app.asset_protocol_scope().allow_directory(&s.recordings_dir, true);
@@ -237,6 +249,9 @@ fn export_game(app: AppHandle, state: State<AppState>, id: String) -> Result<(),
     let busy = state.exporting.clone();
     let prep = (|| -> Result<(Vec<std::path::PathBuf>, std::path::PathBuf), String> {
         let s = store.load_session(&id).map_err(|e| e.to_string())?;
+        if is_live(&s, None) {
+            return Err("This game is still recording.".into());
+        }
         let chunks: Vec<_> = s.chunks.iter().map(|c| store.chunk_path(&c.file)).filter(|p| p.exists()).collect();
         if chunks.is_empty() {
             return Err("This game has no footage.".into());
@@ -284,14 +299,21 @@ fn take_open_game(state: State<AppState>) -> Option<String> {
     state.open_game.lock().take()
 }
 
+/// Stops the engine, with a moment to finalise the running chunk and report.
+fn stop_engine(state: &AppState) {
+    let _ = state.engine.tx.send(Command::Shutdown);
+    if engine::RECORDS {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+    }
+}
+
 /// The title bar's close button: hide to the tray, or quit if that setting is off.
 #[tauri::command]
 fn close_window(app: AppHandle, window: tauri::WebviewWindow, state: State<AppState>) {
-    if state.settings.lock().close_to_tray {
+    if engine::RECORDS && state.settings.lock().close_to_tray {
         let _ = window.hide();
     } else {
-        let _ = state.engine.tx.send(Command::Shutdown);
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        stop_engine(&state);
         app.exit(0);
     }
 }
@@ -319,6 +341,9 @@ fn get_session(state: State<AppState>, id: String) -> Result<SessionView, String
 /// report if event times changed.
 #[tauri::command]
 async fn align_session(state: State<'_, AppState>, id: String) -> Result<Option<SessionView>, String> {
+    if !engine::RECORDS {
+        return Ok(None); // Finals Replay does it
+    }
     let live = live_id(&state);
     if live.as_deref() == Some(id.as_str()) {
         return Ok(None);
@@ -348,14 +373,27 @@ fn delete_session(state: State<AppState>, id: String) -> Result<(), String> {
     if live_id(&state).as_deref() == Some(id.as_str()) {
         return Err("This game is still in progress.".into());
     }
+    if !engine::RECORDS {
+        return Err("Delete games in Finals Replay for now: it looks after the recordings.".into());
+    }
     state.store()?.delete_session(&id).map_err(|e| e.to_string())
+}
+
+/// A report to edit. While Finals Replay is still writing it, an edit would be
+/// lost or undo what it wrote.
+fn load_finished(store: &Store, id: &str) -> Result<Session, String> {
+    let s = store.load_session(id).map_err(|e| e.to_string())?;
+    if is_live(&s, None) {
+        return Err("This game is still recording.".into());
+    }
+    Ok(s)
 }
 
 /// action: "remove" | "restore" | "confirm"
 #[tauri::command]
 fn update_event(state: State<AppState>, session_id: String, event_id: u32, action: String) -> Result<SessionView, String> {
     let store = state.store()?;
-    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let mut s = load_finished(&store, &session_id)?;
     let mut found = false;
     for m in &mut s.matches {
         if let Some(e) = m.events.iter_mut().find(|e| e.id == event_id) {
@@ -389,7 +427,7 @@ fn update_event(state: State<AppState>, session_id: String, event_id: u32, actio
 #[tauri::command]
 fn set_event_who(state: State<AppState>, session_id: String, event_id: u32, who: Option<String>) -> Result<SessionView, String> {
     let store = state.store()?;
-    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let mut s = load_finished(&store, &session_id)?;
     let who = who.map(|w| w.trim().to_string()).filter(|w| !w.is_empty());
     let e = s
         .matches
@@ -412,7 +450,7 @@ fn set_event_who(state: State<AppState>, session_id: String, event_id: u32, who:
 #[tauri::command]
 fn set_ranked_rs(state: State<AppState>, session_id: String, before: Option<i32>, after: Option<i32>) -> Result<SessionView, String> {
     let store = state.store()?;
-    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let mut s = load_finished(&store, &session_id)?;
     let ok = |v: Option<i32>| v.filter(|x| (0..=200_000).contains(x));
     let r = s.ranked.get_or_insert_with(Default::default);
     r.rs_before_manual = ok(before);
@@ -428,7 +466,7 @@ fn set_ranked_rs(state: State<AppState>, session_id: String, before: Option<i32>
 #[tauri::command]
 fn add_event(state: State<AppState>, session_id: String, t_ms: i64, kind: String) -> Result<SessionView, String> {
     let store = state.store()?;
-    let mut s = store.load_session(&session_id).map_err(|e| e.to_string())?;
+    let mut s = load_finished(&store, &session_id)?;
     let kind = match kind.as_str() {
         "elim" => EventKind::Elim,
         "death" => EventKind::Death,
@@ -550,6 +588,9 @@ fn get_update(state: State<AppState>) -> Option<UpdateInfo> {
 
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if !finals_core::updates::ENABLED {
+        return Err("This early version doesn't update itself yet.".into());
+    }
     find_update(&app).await
 }
 
@@ -615,7 +656,7 @@ fn single_instance() -> bool {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
     unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\FinalsReplaySingleInstance"));
+        let h = CreateMutexW(None, true, w!("Local\\VshubClipsSingleInstance"));
         if h.is_err() {
             return true;
         }
@@ -646,7 +687,7 @@ fn show_main(app: &AppHandle) -> bool {
     false
 }
 
-const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\FinalsReplayShow");
+const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\VshubClipsShow");
 
 /// Another launch (Start menu, shortcut) signals the running instance to
 /// show its window, whether or not one exists yet.
@@ -685,14 +726,14 @@ fn main() {
         }
         return;
     }
-    log::info!("Finals Replay {} starting", env!("CARGO_PKG_VERSION"));
+    log::info!("VSHUB Clips {} starting", env!("CARGO_PKG_VERSION"));
 
     let settings = Settings::load();
     if !Settings::path().exists() {
         let _ = settings.save();
     }
     // Keeps the Run entry pointing at this executable (or removes it).
-    if let Err(e) = finals_core::autostart::apply(settings.start_with_windows) {
+    if let Err(e) = finals_core::autostart::apply(engine::RECORDS && settings.start_with_windows) {
         log::warn!("start with Windows: {e}");
     }
     // From the Run entry: stay in the tray (setup still shows on a first run).
@@ -763,24 +804,26 @@ fn main() {
                     let _ = h2.emit("game-detected", ());
                 }
             });
-            let eng = engine::start(settings.clone(), on_event);
+            let eng = if engine::RECORDS { engine::start(settings.clone(), on_event) } else { engine::idle() };
             // `--overhead-test`: run the overhead test as soon as the game is up.
             if std::env::args().any(|a| a == "--overhead-test") {
                 let _ = eng.tx.send(Command::OverheadTest);
             }
             app.manage(AppState { settings: Mutex::new(settings.clone()), engine: eng, open_game: Mutex::new(None), exporting: Arc::new(Mutex::new(None)), update: Mutex::new(None), updating: Default::default(), mic_test: Mutex::new(None) });
             listen_for_show(handle.clone());
-            watch_for_updates(handle.clone());
+            if finals_core::updates::ENABLED {
+                watch_for_updates(handle.clone());
+            }
             if !tray_start {
                 show_main(&handle);
             }
 
             // Tray
-            let open = MenuItem::with_id(app, "open", "Open Finals Replay", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "Open VSHUB Clips", true, None::<&str>)?;
             let finish = MenuItem::with_id(app, "finish", "End current game now", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &finish, &quit])?;
-            let mut tray = TrayIconBuilder::with_id("main").tooltip("Finals Replay").menu(&menu).show_menu_on_left_click(false);
+            let mut tray = TrayIconBuilder::with_id("main").tooltip("VSHUB Clips").menu(&menu).show_menu_on_left_click(false);
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
@@ -794,9 +837,7 @@ fn main() {
                 }
                 "quit" => {
                     let st = app.state::<AppState>();
-                    let _ = st.engine.tx.send(Command::Shutdown);
-                    // Give the engine a moment to finalise the running chunk/report.
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    stop_engine(&st);
                     app.exit(0);
                 }
                 _ => {}
@@ -813,17 +854,17 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let st = window.state::<AppState>();
-                if st.settings.lock().close_to_tray {
+                if engine::RECORDS && st.settings.lock().close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
-                    let _ = st.engine.tx.send(Command::Shutdown);
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    stop_engine(&st);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            records,
             take_open_game,
             export_game,
             get_settings,
@@ -858,7 +899,7 @@ fn main() {
             open_release_notes
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Finals Replay");
+        .expect("error while running VSHUB Clips");
 }
 
 #[cfg(test)]

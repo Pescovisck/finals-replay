@@ -1,0 +1,13 @@
+# Changelog
+
+VSHUB Clips has its own version numbers, starting at 0.1.0. It was split off
+from Finals Replay 0.5.0.
+
+## 0.1.0 (in development)
+
+- Its own app: name, icon, settings and installer, so it sits next to Finals
+  Replay. It shows the games Finals Replay recorded and doesn't record itself.
+- Includes fixes made on top of Finals Replay 0.5.0: footage no longer goes
+  missing when another program holds the recordings index; Point Break games
+  start on time; event modes get their right name; a teammate can be the one who
+  eliminated you; one missed process check no longer counts as the game closing.

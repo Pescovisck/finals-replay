@@ -1,4 +1,24 @@
-# Finals Replay
+# VSHUB Clips
+
+Clips, replays and stats for THE FINALS, from [Versus Hub](https://vshub.io).
+
+**Early development.** Version 0.1 runs next to
+[Finals Replay](https://github.com/QuentinSoftpaw/finals-replay): Finals Replay
+keeps recording your games, and VSHUB Clips opens the same recordings to make
+clips from them. It has its own settings and never records, deletes or tidies
+anything itself. It takes over the recording later on.
+
+VSHUB Clips grew out of Finals Replay by QuentinSoftpaw and keeps its history
+and its license, GPL-3.0-or-later. The Versus Hub and VSHUB names and logos
+aren't covered by that license.
+
+What's planned is in the [issues](../../issues), and what changed is in the
+[changelog](CHANGELOG.md). Everything below describes the parts carried over from
+Finals Replay.
+
+---
+
+## Finals Replay
 
 A lightweight auto-recorder and match reporter for THE FINALS. It stands in for a
 replay system from your own point of view: every game you play is recorded, read

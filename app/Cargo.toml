@@ -1,16 +1,16 @@
 [package]
-name = "finals-replay"
-version = "0.5.0"
+name = "vshub-clips"
+version = "0.1.0"
 edition = "2024"
-description = "Lightweight auto-recorder and match reporter for THE FINALS"
-default-run = "finals-replay"
+description = "Clips, replays and match reports for THE FINALS, by Versus Hub"
+default-run = "vshub-clips"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/QuentinSoftpaw/finals-replay"
-homepage = "https://github.com/QuentinSoftpaw/finals-replay"
-authors = ["QuentinSoftpaw"]
+repository = "https://github.com/Pescovisck/vshub-clips"
+homepage = "https://github.com/Pescovisck/vshub-clips"
+authors = ["QuentinSoftpaw", "Versus Hub"]
 
 [[bin]]
-name = "finals-replay"
+name = "vshub-clips"
 path = "src/main.rs"
 
 [[bin]]

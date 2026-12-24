@@ -123,6 +123,22 @@ impl CaptureRun {
     }
 }
 
+/// Whether this app records games itself. Off while VSHUB Clips is built next
+/// to Finals Replay: Finals Replay keeps recording, writing reports and
+/// tidying the recordings folder, and two apps doing that in one folder would
+/// record twice and mistake each other's game in progress for a crash.
+pub const RECORDS: bool = false;
+
+/// An engine that takes commands and does nothing with them.
+pub fn idle() -> EngineHandle {
+    let (tx, rx) = unbounded::<Command>();
+    std::thread::Builder::new()
+        .name("engine-idle".into())
+        .spawn(move || while !matches!(rx.recv(), Ok(Command::Shutdown) | Err(_)) {})
+        .expect("spawn engine");
+    EngineHandle { tx, status: Arc::new(Mutex::new(None)) }
+}
+
 pub fn start(settings: Settings, on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>) -> EngineHandle {
     let (tx, rx) = unbounded::<Command>();
     let status = Arc::new(Mutex::new(None));

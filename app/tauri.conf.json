@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Finals Replay",
-  "version": "0.5.0",
-  "identifier": "com.finalsreplay.app",
+  "productName": "VSHUB Clips",
+  "version": "0.1.0",
+  "identifier": "io.vshub.clips",
   "build": {
     "frontendDist": "../ui"
   },
@@ -12,7 +12,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "Finals Replay",
+        "title": "VSHUB Clips",
         "width": 1360,
         "height": 860,
         "minWidth": 1000,
@@ -39,8 +39,8 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "publisher": "QuentinSoftpaw",
-    "shortDescription": "Auto-recorder and match reporter for THE FINALS",
+    "publisher": "Versus Hub",
+    "shortDescription": "Clips, replays and match reports for THE FINALS",
     "windows": {
       "nsis": {
         "installMode": "currentUser",
@@ -49,18 +49,16 @@
       }
     },
     "license": "GPL-3.0-or-later",
-    "homepage": "https://github.com/QuentinSoftpaw/finals-replay",
-    "copyright": "Copyright (C) 2026 QuentinSoftpaw. Licensed under the GNU GPL v3 or later.",
+    "homepage": "https://github.com/Pescovisck/vshub-clips",
+    "copyright": "Copyright (C) 2026 QuentinSoftpaw and Versus Hub. Licensed under the GNU GPL v3 or later.",
     "category": "Video",
-    "longDescription": "Records THE FINALS automatically and turns each game into a report: full footage, your elims, deaths, assists and revives on a timeline, the lobby scoreboard, and ranked progress.",
-    "createUpdaterArtifacts": true
+    "longDescription": "Turns recorded games of THE FINALS into clips and reports: full footage, your elims, deaths, assists and revives on a timeline, the lobby scoreboard, and ranked progress.",
+    "createUpdaterArtifacts": false
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM4MjVENkEzOUQ1NkE2RDMKUldUVHBsYWRvOVlseURGN1JhWld2RkkwNUZFSGk4Ukt2bDA3KzhZMUVIYVRKOEFKcTNnM2s2ekUK",
-      "endpoints": [
-        "https://github.com/QuentinSoftpaw/finals-replay/releases/latest/download/latest.json"
-      ],
+      "pubkey": "",
+      "endpoints": [],
       "windows": {
         "installMode": "passive"
       }

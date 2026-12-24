@@ -6,7 +6,11 @@ use std::path::PathBuf;
 
 use crate::engine::Status;
 
-pub const REPO_URL: &str = "https://github.com/QuentinSoftpaw/finals-replay";
+pub const REPO_URL: &str = "https://github.com/Pescovisck/vshub-clips";
+
+/// Off until VSHUB Clips has public releases and its own signing key
+/// (`plugins.updater` in tauri.conf.json is empty until then).
+pub const ENABLED: bool = false;
 
 /// How often to look for a new version while the app runs, after a first
 /// look shortly after launch.

@@ -1,5 +1,5 @@
 "use strict";
-// Finals Replay UI. Plain JS, no build step. Talks to the Rust side through
+// VSHUB Clips UI. Plain JS, no build step. Talks to the Rust side through
 // Tauri commands (invoke) and events (listen). A mock backend kicks in when
 // opened outside the app, for UI development in a normal browser.
 
@@ -425,7 +425,8 @@ function setPage(html) {
 function renderPill() {
   const p = $("#status-pill"); const s = state.status;
   let cls = "pill-idle", label = "Waiting for THE FINALS";
-  if (s) {
+  if (!state.records) label = "Finals Replay is recording for now";
+  else if (s) {
     if (!s.game_running) { cls = "pill-idle"; label = "Waiting for THE FINALS"; }
     else if (s.recording) { cls = "pill-rec"; label = s.phase === "in_match" ? "Recording · in match" : s.live ? "Recording · between rounds" : "Recording"; }
     else { cls = "pill-ready"; label = s.phase === "menu" ? "Game detected · in menus" : "Game detected"; }
@@ -450,7 +451,7 @@ window.addEventListener("hashchange", () => { footage?.v.pause(); route(); });
 async function renderDashboard() {
   setPage(`<div class="page stack">
     <div id="dash-banner"></div>
-    <div class="grid-2">
+    <div class="grid-2" ${state.records ? "" : "hidden"}>
       <div class="panel" id="dash-status"></div>
       <div class="panel" id="dash-storage"></div>
     </div>
@@ -2011,6 +2012,7 @@ async function renderSettings() {
   ];
   setPage(`<div class="page sc"><div class="sc-head"><h1>Settings</h1><button class="kofi" id="kofi-full">${cup}<span>Support me on Ko-fi!</span></button></div>
     <nav class="sidx" aria-label="Settings sections"><div class="sidx-in" id="sidx">${[["rec", "Recording"], ["audio", "Audio"], ["storage", "Storage"], ["reports", "Reports"], ["app", "App"], ["adv", "Advanced"]].map(([id, l], i) => `<a href="#s-${id}" class="${i ? "" : "on"}">${l}</a>`).join("")}<span class="ind" id="sidx-ind"></span></div><span class="saved-tag" id="saved" role="status"></span></nav>
+    ${state.records ? "" : `<div class="banner"><div><b>Finals Replay still does the recording.</b> <span class="sub">VSHUB Clips reads its games and leaves its settings alone. What you change here applies once VSHUB Clips records by itself.</span></div></div>`}
     ${sections.join("")}</div>`);
 
   // Saving: the whole form, whenever anything is committed.
@@ -2162,7 +2164,7 @@ async function renderSettings() {
   invoke("app_version").then((v) => { if (v && $("#f-version")) $("#f-version").textContent = `Version ${v}`; }).catch(() => {});
   $("#check-update").onclick = async (e) => {
     const b = e.currentTarget; b.disabled = true;
-    try { const u = await invoke("check_update"); setUpdate(u); if (u) showUpdate(); else toast("Finals Replay is up to date."); }
+    try { const u = await invoke("check_update"); setUpdate(u); if (u) showUpdate(); else toast("VSHUB Clips is up to date."); }
     catch (err) { toast(esc(err)); }
     b.disabled = false;
   };
@@ -2182,14 +2184,14 @@ function renderUpdateBtn() {
   if (!u) return;
   b.classList.toggle("busy", p != null);
   b.querySelector("span").textContent = p != null ? `Updating ${Math.round(p * 100)}%` : `Update ${u.version}`;
-  b.title = `Finals Replay ${u.version}`;
+  b.title = `VSHUB Clips ${u.version}`;
 }
 function showUpdate() {
   const u = state.update; if (!u || $(".update-dlg")) return;
   const el = document.createElement("div");
   el.className = "setup-back";
   el.innerHTML = `<div class="setup update-dlg" role="dialog" aria-modal="true" aria-labelledby="upd-title">
-    <h1 id="upd-title">Finals Replay ${esc(u.version)}</h1>
+    <h1 id="upd-title">VSHUB Clips ${esc(u.version)}</h1>
     <div class="sub from">Installed: ${esc(u.current)}</div>
     ${u.notes && u.notes.trim() ? `<div class="update-notes">${esc(u.notes.trim())}</div>` : ""}
     <div class="row setup-actions"><button class="btn ghost" id="upd-notes">Release notes</button><span class="spacer"></span><button class="btn ghost" id="upd-later">Later</button><button class="btn primary" id="upd-go">Update now</button></div>
@@ -2223,7 +2225,7 @@ function showSetup() {
   const el = document.createElement("div");
   el.className = "setup-back";
   el.innerHTML = `<div class="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title">
-    <h1 id="setup-title">Welcome to Finals Replay</h1>
+    <h1 id="setup-title">Welcome to VSHUB Clips</h1>
     <div class="form">
       <label class="k" for="su-name">In-game name</label>
       <div><input id="su-name" type="text" placeholder="e.g. Name#1234" value="${esc(s.player_name || "")}"/></div>
@@ -2272,6 +2274,8 @@ function showSetup() {
 
 async function boot() {
   try { state.settings = await invoke("get_settings"); } catch {}
+  // False while Finals Replay does the recording and this app shows it.
+  try { state.records = (await invoke("records")) !== false; } catch { state.records = true; }
   try { state.status = await invoke("get_status"); } catch {}
   renderPill();
   route();
@@ -2357,6 +2361,7 @@ var MockBackend = (() => {
         case "get_settings": return settings;
         case "save_settings": settings = args.settings; status.player_name_missing = !settings.player_name; return settings;
         case "get_status": return status;
+        case "records": return !new URLSearchParams(location.search).has("viewer"); // Dev hook: ?viewer = Finals Replay records
         case "take_open_game": return null;
         case "app_version": return "0.2.0";
         case "mic_test_start": mockMic = { volume: args.volume, t0: performance.now() }; return null;

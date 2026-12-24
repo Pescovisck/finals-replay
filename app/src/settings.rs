@@ -204,7 +204,12 @@ pub fn config_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("FinalsReplay")
+        .join("VSHUB Clips")
+}
+
+/// Finals Replay's settings, the app VSHUB Clips grew out of.
+fn finals_replay_settings() -> PathBuf {
+    config_dir().with_file_name("FinalsReplay").join("settings.json")
 }
 
 impl Settings {
@@ -212,8 +217,14 @@ impl Settings {
         config_dir().join("settings.json")
     }
 
+    /// Our own settings; before there are any, a copy of Finals Replay's, so
+    /// its recordings folder and player name carry over. Its file is only read.
     pub fn load() -> Self {
-        Self::load_from(&Self::path())
+        Self::load_first(&[Self::path(), finals_replay_settings()])
+    }
+
+    fn load_first(paths: &[PathBuf]) -> Self {
+        paths.iter().find(|p| p.exists()).map(|p| Self::load_from(p)).unwrap_or_default()
     }
 
     pub fn load_from(p: &Path) -> Self {
@@ -275,6 +286,22 @@ mod tests {
         assert!((Quality::Max.gb_per_hour() - 18.1).abs() < 0.1);
         let q: Quality = serde_json::from_str("\"max\"").unwrap();
         assert_eq!(q, Quality::Max);
+    }
+
+    /// Our settings win; without any, Finals Replay's are used; without
+    /// either, the defaults.
+    #[test]
+    fn settings_carry_over_from_finals_replay() {
+        let d = std::env::temp_dir().join(format!("vshub-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (ours, theirs) = (d.join("ours.json"), d.join("theirs.json"));
+        let paths = [ours.clone(), theirs.clone()];
+        assert_eq!(Settings::load_first(&paths).player_name, "");
+        std::fs::write(&theirs, r#"{"player_name":"Old","quality":"high"}"#).unwrap();
+        assert_eq!(Settings::load_first(&paths).player_name, "Old");
+        std::fs::write(&ours, r#"{"player_name":"New","quality":"high"}"#).unwrap();
+        assert_eq!(Settings::load_first(&paths).player_name, "New");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A new install shows setup and starts with Windows; settings saved
